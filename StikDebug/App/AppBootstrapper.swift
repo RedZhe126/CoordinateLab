@@ -10,28 +10,17 @@ import UIKit
 enum AppBootstrapper {
     static func configure() {
         registerDefaultSettings()
-        startConfiguredKeepAliveServices()
+        _ = TunnelManager.shared
+        _ = SimulationNotificationManager.shared
+        NetworkPathMonitor.shared.start()
+        SimulationNotificationManager.shared.requestAuthorizationIfNeeded()
         applyDocumentPickerCopyWorkaround()
     }
 
     private static func registerDefaultSettings() {
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        let enableAdvancedOptions = os.majorVersion >= 19
-
         UserDefaults.standard.register(defaults: [
-            "enableAdvancedOptions": enableAdvancedOptions,
-            UserDefaults.Keys.txmOverride: false,
-            UserDefaults.Keys.confirmExternalJITRequests: true,
-            "keepAliveAudio": true,
             "keepAliveLocation": true
         ])
-    }
-
-    private static func startConfiguredKeepAliveServices() {
-        guard UserDefaults.standard.bool(forKey: "keepAliveAudio") else {
-            return
-        }
-        BackgroundAudioManager.shared.start()
     }
 
     private static func applyDocumentPickerCopyWorkaround() {

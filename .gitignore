@@ -95,3 +95,18 @@ iOSInjectionProject/
 .DS_Store
 .vscode/settings.json
 .vscode 
+
+# Sensitive device and signing material
+**/pairingFile.plist
+**/rp_pairing_file.plist
+*.mobiledevicepairing
+*.mobiledevicepair
+*.mobileprovision
+*.p12
+*.pfx
+*.cer
+*.key
+*.pem
+*.log
+DDI/
+Local.xcconfig

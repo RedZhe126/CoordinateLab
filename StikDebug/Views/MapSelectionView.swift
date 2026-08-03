@@ -36,6 +36,7 @@ private enum RouteSearchField {
 
 private struct RouteSimulationPlan {
     let displayCoordinates: [CLLocationCoordinate2D]
+    let maneuverCoordinates: [CLLocationCoordinate2D]
     let distance: CLLocationDistance
     let expectedTravelTime: TimeInterval
 }
@@ -43,8 +44,9 @@ private struct RouteSimulationPlan {
 private enum RouteSimulationDefaults {
     static let pathSamplingDistance: CLLocationDistance = 10
     static let playbackTickInterval: TimeInterval = 0.5
-    static let minimumSpeedMetersPerSecond: CLLocationSpeed = 1.0
-    static let importedRouteFallbackSpeedMetersPerSecond: CLLocationSpeed = 13.4
+    static let defaultSpeedKilometersPerHour = 30.0
+    static let minimumSpeedKilometersPerHour = 1.0
+    static let maximumSpeedKilometersPerHour = 100.0
 }
 
 private struct RoutePlaybackSample {
@@ -52,29 +54,117 @@ private struct RoutePlaybackSample {
     let delayFromPrevious: TimeInterval
 }
 
-private struct OpenStreetMapWay {
-    let geometry: [CLLocationCoordinate2D]
-    let speedLimitMetersPerSecond: CLLocationSpeed
-}
-
-private enum OpenStreetMapSpeedLimitService {
-    static let endpoint = URL(string: "https://overpass-api.de/api/interpreter")!
-    static let copyrightURL = URL(string: "https://www.openstreetmap.org/copyright")!
-    static let boundingBoxPaddingDegrees = 0.0015
-    static let nearestWayThreshold: CLLocationDistance = 40
-}
-
-private struct OverpassResponse: Decodable {
-    let elements: [Element]
-
-    struct Element: Decodable {
-        let tags: [String: String]?
-        let geometry: [Coordinate]?
+private func advanceRoutePosition(
+    along coordinates: [CLLocationCoordinate2D],
+    segmentIndex: inout Int,
+    segmentFraction: inout Double,
+    distance: CLLocationDistance
+) -> (coordinate: CLLocationCoordinate2D, completed: Bool)? {
+    guard coordinates.count > 1, segmentIndex < coordinates.count - 1 else {
+        return coordinates.last.map { ($0, true) }
     }
 
-    struct Coordinate: Decodable {
-        let lat: Double
-        let lon: Double
+    var remainingDistance = max(0, distance)
+    var currentCoordinate = interpolateCoordinate(
+        from: coordinates[segmentIndex],
+        to: coordinates[segmentIndex + 1],
+        fraction: segmentFraction
+    )
+
+    while segmentIndex < coordinates.count - 1 {
+        let start = coordinates[segmentIndex]
+        let end = coordinates[segmentIndex + 1]
+        let segmentDistance = CLLocation(latitude: start.latitude, longitude: start.longitude)
+            .distance(from: CLLocation(latitude: end.latitude, longitude: end.longitude))
+
+        guard segmentDistance > 0 else {
+            segmentIndex += 1
+            segmentFraction = 0
+            currentCoordinate = end
+            continue
+        }
+
+        let distanceToEnd = segmentDistance * (1 - segmentFraction)
+        if remainingDistance < distanceToEnd {
+            segmentFraction += remainingDistance / segmentDistance
+            currentCoordinate = interpolateCoordinate(from: start, to: end, fraction: segmentFraction)
+            return (currentCoordinate, false)
+        }
+
+        remainingDistance -= distanceToEnd
+        segmentIndex += 1
+        segmentFraction = 0
+        currentCoordinate = end
+
+        if segmentIndex >= coordinates.count - 1 {
+            return (currentCoordinate, true)
+        }
+    }
+
+    return (currentCoordinate, true)
+}
+
+private func realisticSpeedFactor(
+    at coordinate: CLLocationCoordinate2D,
+    maneuverCoordinates: [CLLocationCoordinate2D],
+    elapsedTime: TimeInterval
+) -> Double {
+    // Two slow waves make the speed feel organic without sudden random jumps.
+    let gentleVariation = 0.97
+        + (0.035 * sin(elapsedTime / 7.0))
+        + (0.015 * sin(elapsedTime / 2.6))
+
+    guard let nearestManeuverDistance = maneuverCoordinates.lazy.map({ maneuver in
+        CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            .distance(from: CLLocation(latitude: maneuver.latitude, longitude: maneuver.longitude))
+    }).min(), nearestManeuverDistance < 70 else {
+        return gentleVariation
+    }
+
+    // Smoothly slow near Apple Maps maneuver points and accelerate after passing them.
+    let normalizedDistance = max(0, min(1, nearestManeuverDistance / 70))
+    let smoothDistance = normalizedDistance * normalizedDistance * (3 - (2 * normalizedDistance))
+    let maneuverFactor = 0.58 + (0.42 * smoothDistance)
+    return min(gentleVariation, maneuverFactor)
+}
+
+private struct LocationCooldownCapsule: View {
+    let endDate: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let remainingSeconds = max(0, Int(ceil(endDate.timeIntervalSince(context.date))))
+
+            if remainingSeconds > 0 {
+                HStack(spacing: 8) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .foregroundStyle(.orange)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Location cooldown \(formattedTime(remainingSeconds))")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                        Text("Wait before simulating the next location")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .stroke(.orange.opacity(0.35), lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Location cooldown")
+                .accessibilityValue("\(remainingSeconds) seconds remaining")
+            }
+        }
+    }
+
+    private func formattedTime(_ totalSeconds: Int) -> String {
+        String(format: "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
     }
 }
 
@@ -126,190 +216,17 @@ private func sampledRouteCoordinates(
     return sampled
 }
 
-private func midpointCoordinate(
-    from start: CLLocationCoordinate2D,
-    to end: CLLocationCoordinate2D
-) -> CLLocationCoordinate2D {
-    interpolateCoordinate(from: start, to: end, fraction: 0.5)
-}
-
-private func distanceAlong(_ coordinates: [CLLocationCoordinate2D]) -> CLLocationDistance {
-    zip(coordinates, coordinates.dropFirst()).reduce(0) { total, pair in
-        total + CLLocation(latitude: pair.0.latitude, longitude: pair.0.longitude)
-            .distance(from: CLLocation(latitude: pair.1.latitude, longitude: pair.1.longitude))
-    }
-}
-
-private func distanceFromPoint(
-    _ point: MKMapPoint,
-    toSegmentFrom start: MKMapPoint,
-    to end: MKMapPoint
-) -> CLLocationDistance {
-    let dx = end.x - start.x
-    let dy = end.y - start.y
-
-    guard dx != 0 || dy != 0 else {
-        return point.distance(to: start)
-    }
-
-    let projection = max(0, min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / ((dx * dx) + (dy * dy))))
-    let projectedPoint = MKMapPoint(
-        x: start.x + (dx * projection),
-        y: start.y + (dy * projection)
-    )
-    return point.distance(to: projectedPoint)
-}
-
-private func parseSpeedLimitMetersPerSecond(from rawValue: String) -> CLLocationSpeed? {
-    let normalized = rawValue
-        .lowercased()
-        .split(separator: ";")
-        .first?
-        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-    guard !normalized.isEmpty else { return nil }
-    guard normalized != "none",
-          normalized != "signals",
-          normalized != "implicit",
-          normalized != "walk" else {
-        return nil
-    }
-
-    let scanner = Scanner(string: normalized)
-    guard let numericValue = scanner.scanDouble() else { return nil }
-
-    if normalized.contains("mph") {
-        return numericValue * 0.44704
-    }
-    if normalized.contains("knot") {
-        return numericValue * 0.514444
-    }
-
-    return numericValue / 3.6
-}
-
-private func speedLimitMetersPerSecond(from tags: [String: String]) -> CLLocationSpeed? {
-    if let maxspeed = tags["maxspeed"],
-       let parsed = parseSpeedLimitMetersPerSecond(from: maxspeed) {
-        return parsed
-    }
-
-    let directionalValues = [
-        tags["maxspeed:forward"],
-        tags["maxspeed:backward"]
-    ]
-        .compactMap { $0 }
-        .compactMap(parseSpeedLimitMetersPerSecond(from:))
-
-    guard !directionalValues.isEmpty else { return nil }
-    return directionalValues.min()
-}
-
-private func overpassQuery(for coordinates: [CLLocationCoordinate2D]) -> String? {
-    guard let first = coordinates.first else { return nil }
-
-    var minLatitude = first.latitude
-    var maxLatitude = first.latitude
-    var minLongitude = first.longitude
-    var maxLongitude = first.longitude
-
-    for coordinate in coordinates.dropFirst() {
-        minLatitude = min(minLatitude, coordinate.latitude)
-        maxLatitude = max(maxLatitude, coordinate.latitude)
-        minLongitude = min(minLongitude, coordinate.longitude)
-        maxLongitude = max(maxLongitude, coordinate.longitude)
-    }
-
-    let padding = OpenStreetMapSpeedLimitService.boundingBoxPaddingDegrees
-    let south = minLatitude - padding
-    let west = minLongitude - padding
-    let north = maxLatitude + padding
-    let east = maxLongitude + padding
-
-    let bbox = String(format: "%.6f,%.6f,%.6f,%.6f", south, west, north, east)
-
-    return """
-    [out:json][timeout:20];
-    (
-      way(\(bbox))[highway][maxspeed];
-      way(\(bbox))[highway]["maxspeed:forward"];
-      way(\(bbox))[highway]["maxspeed:backward"];
-    );
-    out tags geom;
-    """
-}
-
-private func fetchOpenStreetMapWays(for coordinates: [CLLocationCoordinate2D]) async throws -> [OpenStreetMapWay] {
-    guard let query = overpassQuery(for: coordinates) else { return [] }
-
-    var components = URLComponents(url: OpenStreetMapSpeedLimitService.endpoint, resolvingAgainstBaseURL: false)
-    components?.queryItems = [URLQueryItem(name: "data", value: query)]
-    guard let url = components?.url else { return [] }
-
-    let (data, response) = try await URLSession.shared.data(from: url)
-
-    if let httpResponse = response as? HTTPURLResponse,
-       !(200...299).contains(httpResponse.statusCode) {
-        throw NSError(
-            domain: "OpenStreetMapSpeedLimits",
-            code: httpResponse.statusCode,
-            userInfo: [NSLocalizedDescriptionKey: "Overpass returned HTTP \(httpResponse.statusCode)."]
-        )
-    }
-
-    let decoded = try JSONDecoder().decode(OverpassResponse.self, from: data)
-    return decoded.elements.compactMap { element in
-        guard let tags = element.tags,
-              let speedLimit = speedLimitMetersPerSecond(from: tags),
-              let geometry = element.geometry?.map({ CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }),
-              geometry.count > 1 else {
-            return nil
-        }
-
-        return OpenStreetMapWay(
-            geometry: geometry,
-            speedLimitMetersPerSecond: speedLimit
-        )
-    }
-}
-
-private func nearestSpeedLimit(
-    forSegmentFrom start: CLLocationCoordinate2D,
-    to end: CLLocationCoordinate2D,
-    using ways: [OpenStreetMapWay]
-) -> CLLocationSpeed? {
-    let midpoint = MKMapPoint(midpointCoordinate(from: start, to: end))
-    var bestMatch: (speed: CLLocationSpeed, distance: CLLocationDistance)?
-
-    for way in ways {
-        for (wayStart, wayEnd) in zip(way.geometry, way.geometry.dropFirst()) {
-            let candidateDistance = distanceFromPoint(
-                midpoint,
-                toSegmentFrom: MKMapPoint(wayStart),
-                to: MKMapPoint(wayEnd)
-            )
-
-            if bestMatch == nil || candidateDistance < bestMatch!.distance {
-                bestMatch = (way.speedLimitMetersPerSecond, candidateDistance)
-            }
-        }
-    }
-
-    guard let bestMatch,
-          bestMatch.distance <= OpenStreetMapSpeedLimitService.nearestWayThreshold else {
-        return nil
-    }
-
-    return bestMatch.speed
-}
-
 private func buildPlaybackSamples(
     from displayCoordinates: [CLLocationCoordinate2D],
-    speedWays: [OpenStreetMapWay],
-    fallbackSpeedMetersPerSecond: CLLocationSpeed
+    speedKilometersPerHour: Double
 ) -> [RoutePlaybackSample] {
     guard let firstCoordinate = displayCoordinates.first else { return [] }
 
+    let clampedSpeed = min(
+        max(speedKilometersPerHour, RouteSimulationDefaults.minimumSpeedKilometersPerHour),
+        RouteSimulationDefaults.maximumSpeedKilometersPerHour
+    )
+    let speedMetersPerSecond = clampedSpeed / 3.6
     var samples = [RoutePlaybackSample(coordinate: firstCoordinate, delayFromPrevious: 0)]
 
     for (start, end) in zip(displayCoordinates, displayCoordinates.dropFirst()) {
@@ -317,9 +234,7 @@ private func buildPlaybackSamples(
             .distance(from: CLLocation(latitude: end.latitude, longitude: end.longitude))
         guard segmentDistance > 0 else { continue }
 
-        let speedLimit = nearestSpeedLimit(forSegmentFrom: start, to: end, using: speedWays) ?? fallbackSpeedMetersPerSecond
-        let clampedSpeed = max(speedLimit, RouteSimulationDefaults.minimumSpeedMetersPerSecond)
-        let segmentTravelTime = segmentDistance / clampedSpeed
+        let segmentTravelTime = segmentDistance / speedMetersPerSecond
         let segmentStepCount = max(1, Int(ceil(segmentTravelTime / RouteSimulationDefaults.playbackTickInterval)))
         let stepDelay = segmentTravelTime / Double(segmentStepCount)
 
@@ -336,18 +251,6 @@ private func buildPlaybackSamples(
     }
 
     return samples
-}
-
-private func prefetchRoutePlaybackSamples(
-    displayCoordinates: [CLLocationCoordinate2D],
-    fallbackSpeedMetersPerSecond: CLLocationSpeed
-) async -> [RoutePlaybackSample] {
-    let speedWays = (try? await fetchOpenStreetMapWays(for: displayCoordinates)) ?? []
-    return buildPlaybackSamples(
-        from: displayCoordinates,
-        speedWays: speedWays,
-        fallbackSpeedMetersPerSecond: fallbackSpeedMetersPerSecond
-    )
 }
 
 private enum CoordinateImportError: LocalizedError {
@@ -730,11 +633,12 @@ struct LocationSimulationView: View {
     @State private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @State private var resendTimer: Timer?
     @State private var routeLoadTask: Task<Void, Never>?
-    @State private var routeSpeedPrefetchTask: Task<Void, Never>?
+    @State private var locationSearchTask: Task<Void, Never>?
     @State private var routePlaybackTask: Task<Void, Never>?
+    @State private var isRoutePaused = false
     @State private var isBusy = false
     @State private var isLoadingRoute = false
-    @State private var isPrefetchingRouteSpeeds = false
+    @State private var isSearchingLocation = false
     @State private var isImportingCoordinates = false
     @State private var showAlert = false
     @State private var alertTitle = ""
@@ -752,10 +656,17 @@ struct LocationSimulationView: View {
     @State private var routePlaybackCoordinate: CLLocationCoordinate2D?
     @State private var simulatedCoordinate: CLLocationCoordinate2D?
     @State private var routeRequestID = UUID()
+    @AppStorage("routeSimulationSpeedKilometersPerHour")
+    private var routeSpeedKilometersPerHour = RouteSimulationDefaults.defaultSpeedKilometersPerHour
+    @AppStorage("routeSimulationUsesRealisticSpeed")
+    private var usesRealisticSpeed = false
+    @AppStorage(LocationSimulationCooldown.endTimestampKey)
+    private var cooldownEndTimestamp = 0.0
+    @State private var currentPlaybackSpeedKilometersPerHour: Double?
 
     private static let routeDurationFormatter: DateComponentsFormatter = {
         let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = [.hour, .minute]
+        formatter.allowedUnits = [.hour, .minute, .second]
         formatter.unitsStyle = .abbreviated
         formatter.zeroFormattingBehavior = .dropAll
         return formatter
@@ -800,7 +711,6 @@ struct LocationSimulationView: View {
         routeEndSelection != nil ||
         routePlan != nil ||
         isLoadingRoute ||
-        isPrefetchingRouteSpeeds ||
         routePlaybackCoordinate != nil
     }
 
@@ -810,19 +720,21 @@ struct LocationSimulationView: View {
             value: routePlan.distance / 1000,
             unit: UnitLength.kilometers
         ).formatted(.measurement(width: .abbreviated, usage: .road))
-        let durationText = Self.routeDurationFormatter.string(from: routePlan.expectedTravelTime)
-        if let durationText, !durationText.isEmpty {
-            return "\(distanceText) • ETA \(durationText)"
-        }
-        return distanceText
+        let appleETA = Self.routeDurationFormatter.string(from: routePlan.expectedTravelTime) ?? "—"
+        let simulationDuration = routePlan.distance / (routeSpeedKilometersPerHour / 3.6)
+        let simulationTime = Self.routeDurationFormatter.string(from: simulationDuration) ?? "—"
+        return "Apple Maps: \(distanceText) • ETA \(appleETA) • Simulation \(simulationTime)"
     }
 
     private var routeStatusText: String {
         if isLoadingRoute {
             return "Calculating route…"
         }
-        if isPrefetchingRouteSpeeds {
-            return "Prefetching road speeds…"
+        if isRoutePaused {
+            return "Route paused. Continue from the current location when ready."
+        }
+        if isRouteRunning {
+            return "Route in progress. Speed changes apply immediately."
         }
         if routePlan != nil {
             return "Route ready."
@@ -831,15 +743,6 @@ struct LocationSimulationView: View {
             return "Pick both route endpoints to build the drive."
         }
         return "Plan a route from the toolbar."
-    }
-
-    private var routeAttributionLink: some View {
-        Link(
-            "Speed limit data © OpenStreetMap contributors (ODbL)",
-            destination: OpenStreetMapSpeedLimitService.copyrightURL
-        )
-        .font(.caption2)
-        .foregroundStyle(.secondary)
     }
 
     private var searchResultsListBase: some View {
@@ -932,6 +835,11 @@ struct LocationSimulationView: View {
                 Spacer()
 
                 VStack(spacing: 12) {
+                    if isSearchingLocation {
+                        ProgressView("Searching Apple Maps…")
+                            .font(.footnote)
+                    }
+
                     if isImportingCoordinates {
                         ProgressView("Importing coordinates…")
                             .font(.footnote)
@@ -946,6 +854,16 @@ struct LocationSimulationView: View {
                 .padding(.bottom, 24)
                 .padding(.horizontal, 16)
                 .padding(.horizontal, 16)
+            }
+        }
+        .overlay(alignment: .top) {
+            if cooldownEndTimestamp > 0 {
+                LocationCooldownCapsule(
+                    endDate: Date(timeIntervalSince1970: cooldownEndTimestamp)
+                )
+                .padding(.top, 10)
+                .padding(.horizontal, 16)
+                .allowsHitTesting(false)
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -981,7 +899,7 @@ struct LocationSimulationView: View {
                         searchCompleter.update(query: newValue)
                     }
                     .onSubmit {
-                        applyCoordinatesFromSearchText()
+                        searchAppleMaps()
                     }
             }
         }
@@ -1026,17 +944,24 @@ struct LocationSimulationView: View {
         .onAppear {
             loadBookmarks()
         }
+        .onChange(of: routeSpeedKilometersPerHour) { _, _ in
+            rebuildRoutePlaybackSamples()
+        }
         .onDisappear {
+            let interruptedRoute = isRouteRunning
+            locationSearchTask?.cancel()
+            locationSearchTask = nil
             routeLoadTask?.cancel()
             routeLoadTask = nil
-            routeSpeedPrefetchTask?.cancel()
-            routeSpeedPrefetchTask = nil
             cancelRoutePlayback(resetMarker: true)
             stopResendLoop()
             if backgroundTaskID != .invalid {
                 BackgroundLocationManager.shared.requestStop()
             }
             endBackgroundTask()
+            if interruptedRoute {
+                startCooldownReminder()
+            }
         }
     }
 
@@ -1070,6 +995,18 @@ struct LocationSimulationView: View {
     private func setRoutePlan(_ plan: RouteSimulationPlan?) {
         routePlan = plan
         routePolyline = plan.flatMap { makeRoutePolyline(for: $0.displayCoordinates) }
+        rebuildRoutePlaybackSamples()
+    }
+
+    private func rebuildRoutePlaybackSamples() {
+        guard let routePlan else {
+            routePlaybackSamples = []
+            return
+        }
+        routePlaybackSamples = buildPlaybackSamples(
+            from: routePlan.displayCoordinates,
+            speedKilometersPerHour: routeSpeedKilometersPerHour
+        )
     }
 
     private func makeRoutePolyline(for coordinates: [CLLocationCoordinate2D]) -> MKPolyline? {
@@ -1089,18 +1026,51 @@ struct LocationSimulationView: View {
         let request = MKLocalSearch.Request(completion: result)
         MKLocalSearch(request: request).start { response, _ in
             if let item = response?.mapItems.first {
-                applySelection(item.placemark.coordinate)
+                DispatchQueue.main.async {
+                    applySelection(item.placemark.coordinate)
+                }
             }
         }
     }
 
-    private func applyCoordinatesFromSearchText() {
-        let importedCoordinates = CoordinateImportParser.parseInline(searchText)
-        guard !importedCoordinates.isEmpty else { return }
+    private func searchAppleMaps() {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
 
-        searchText = ""
-        searchCompleter.results = []
-        applyImportedCoordinates(importedCoordinates, sourceName: "Imported")
+        locationSearchTask?.cancel()
+        isSearchingLocation = true
+        locationSearchTask = Task {
+            defer {
+                isSearchingLocation = false
+                locationSearchTask = nil
+            }
+
+            let request = MKLocalSearch.Request()
+            request.naturalLanguageQuery = query
+            request.resultTypes = [.address, .pointOfInterest]
+
+            do {
+                let response = try await MKLocalSearch(request: request).start()
+                guard !Task.isCancelled else { return }
+                guard let item = response.mapItems.first else {
+                    throw NSError(
+                        domain: "AppleMapsSearch",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "Apple Maps did not find that location."]
+                    )
+                }
+
+                searchText = ""
+                searchCompleter.results = []
+                applySelection(item.placemark.coordinate)
+            } catch is CancellationError {
+                return
+            } catch {
+                alertTitle = "Search Failed"
+                alertMessage = error.localizedDescription
+                showAlert = true
+            }
+        }
     }
 
     private func importCoordinates(_ result: Result<[URL], Error>) {
@@ -1152,58 +1122,15 @@ struct LocationSimulationView: View {
             return
         }
 
-        routeLoadTask?.cancel()
-        routeLoadTask = nil
-        routeSpeedPrefetchTask?.cancel()
-        routeSpeedPrefetchTask = nil
-        routeRequestID = UUID()
-        setRoutePlan(nil)
-        routePlaybackSamples = []
-        routePlaybackCoordinate = nil
-        isLoadingRoute = false
-        isPrefetchingRouteSpeeds = false
-        coordinate = nil
-
-        let displayCoordinates = sampledRouteCoordinates(
-            from: coordinates,
-            targetDistance: RouteSimulationDefaults.pathSamplingDistance
-        )
-
-        guard displayCoordinates.count > 1,
-              let lastCoordinate = displayCoordinates.last else {
+        guard let lastCoordinate = coordinates.last else {
             applySelection(firstCoordinate)
             return
         }
 
-        let distance = distanceAlong(displayCoordinates)
-        let fallbackSpeed = RouteSimulationDefaults.importedRouteFallbackSpeedMetersPerSecond
         routeStartSelection = RouteSearchSelection(title: "\(sourceName) Start", coordinate: firstCoordinate)
         routeEndSelection = RouteSearchSelection(title: "\(sourceName) End", coordinate: lastCoordinate)
-        setRoutePlan(RouteSimulationPlan(
-            displayCoordinates: displayCoordinates,
-            distance: distance,
-            expectedTravelTime: distance / fallbackSpeed
-        ))
-
-        if let routePolyline {
-            position = .rect(routePolyline.boundingMapRect)
-        }
-
-        let requestID = UUID()
-        routeRequestID = requestID
-        isPrefetchingRouteSpeeds = true
-        routeSpeedPrefetchTask = Task.detached(priority: .utility) {
-            let playbackSamples = await prefetchRoutePlaybackSamples(
-                displayCoordinates: displayCoordinates,
-                fallbackSpeedMetersPerSecond: fallbackSpeed
-            )
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard routeRequestID == requestID else { return }
-                routePlaybackSamples = playbackSamples
-                isPrefetchingRouteSpeeds = false
-            }
-        }
+        coordinate = nil
+        refreshRoute()
     }
 
     private func showImportError(_ error: Error) {
@@ -1251,7 +1178,7 @@ struct LocationSimulationView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
-            if isLoadingRoute || isPrefetchingRouteSpeeds {
+            if isLoadingRoute {
                 ProgressView()
                     .controlSize(.small)
             } else if let routeSummaryText {
@@ -1260,7 +1187,35 @@ struct LocationSimulationView: View {
                     .foregroundStyle(.secondary)
             }
 
-            routeAttributionLink
+            VStack(spacing: 4) {
+                HStack {
+                    Text("Movement Speed")
+                        .font(.footnote.weight(.semibold))
+                    Spacer()
+                    Text(speedDisplayText)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                Slider(
+                    value: $routeSpeedKilometersPerHour,
+                    in: RouteSimulationDefaults.minimumSpeedKilometersPerHour...RouteSimulationDefaults.maximumSpeedKilometersPerHour,
+                    step: 1
+                )
+                .accessibilityLabel("Movement Speed")
+                .accessibilityValue("\(Int(routeSpeedKilometersPerHour.rounded())) kilometers per hour")
+
+                Toggle(isOn: $usesRealisticSpeed) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("自然速度變化")
+                            .font(.footnote.weight(.semibold))
+                        Text("接近轉彎或路口時平順減速")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(.teal)
+            }
 
             HStack(spacing: 12) {
                 Button("Stop", action: clear)
@@ -1268,16 +1223,24 @@ struct LocationSimulationView: View {
                     .tint(.red)
                     .disabled(!pairingExists || isBusy || !hasActiveSimulation)
 
-                Button("Play Route", action: simulateRoute)
+                if isRouteRunning {
+                    Button(isRoutePaused ? "Continue" : "Pause") {
+                        isRoutePaused.toggle()
+                    }
                     .buttonStyle(.borderedProminent)
-                    .disabled(
-                        !pairingExists ||
-                        isBusy ||
-                        isLoadingRoute ||
-                        isPrefetchingRouteSpeeds ||
-                        routePlan == nil ||
-                        routePlaybackSamples.isEmpty
-                    )
+                    .tint(isRoutePaused ? .green : .orange)
+                    .disabled(isBusy)
+                } else {
+                    Button("Play Route", action: simulateRoute)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(
+                            !pairingExists ||
+                            isBusy ||
+                            isLoadingRoute ||
+                            routePlan == nil ||
+                            routePlaybackSamples.isEmpty
+                        )
+                }
 
                 Button("Reset", action: resetRouteSelection)
                     .buttonStyle(.bordered)
@@ -1299,6 +1262,7 @@ struct LocationSimulationView: View {
             beginBackgroundTask()
             startResendLoop(with: coord)
             BackgroundLocationManager.shared.requestStart()
+            startCooldownReminder()
         }
     }
 
@@ -1350,10 +1314,9 @@ struct LocationSimulationView: View {
 
     private func clear() {
         guard pairingExists, !isBusy else { return }
+        let interruptedRoute = isRouteRunning
         routeLoadTask?.cancel()
         routeLoadTask = nil
-        routeSpeedPrefetchTask?.cancel()
-        routeSpeedPrefetchTask = nil
         cancelRoutePlayback(resetMarker: true)
         stopResendLoop()
         runLocationCommand(
@@ -1363,6 +1326,12 @@ struct LocationSimulationView: View {
         ) {
             endBackgroundTask()
             BackgroundLocationManager.shared.requestStop()
+            SimulationNotificationManager.shared.notifySimulationEnded(
+                reason: "你已停止並清除目前的模擬定位。"
+            )
+            if interruptedRoute {
+                startCooldownReminder()
+            }
         }
     }
 
@@ -1397,9 +1366,15 @@ struct LocationSimulationView: View {
     private func cancelRoutePlayback(resetMarker: Bool) {
         routePlaybackTask?.cancel()
         routePlaybackTask = nil
+        isRoutePaused = false
+        currentPlaybackSpeedKilometersPerHour = nil
         if resetMarker {
             routePlaybackCoordinate = nil
         }
+    }
+
+    private func startCooldownReminder() {
+        cooldownEndTimestamp = LocationSimulationCooldown.start()
     }
 
     private func applySelection(_ coordinate: CLLocationCoordinate2D) {
@@ -1413,8 +1388,6 @@ struct LocationSimulationView: View {
     private func resetRouteSelection() {
         routeLoadTask?.cancel()
         routeLoadTask = nil
-        routeSpeedPrefetchTask?.cancel()
-        routeSpeedPrefetchTask = nil
         routeRequestID = UUID()
         setRoutePlan(nil)
         routeStartSelection = nil
@@ -1422,26 +1395,21 @@ struct LocationSimulationView: View {
         routePlaybackSamples = []
         routePlaybackCoordinate = nil
         isLoadingRoute = false
-        isPrefetchingRouteSpeeds = false
     }
 
     private func refreshRoute() {
         routeLoadTask?.cancel()
-        routeSpeedPrefetchTask?.cancel()
         setRoutePlan(nil)
-        routePlaybackSamples = []
 
         guard let routeStart = routeStartSelection?.coordinate,
               let routeEnd = routeEndSelection?.coordinate else {
             isLoadingRoute = false
-            isPrefetchingRouteSpeeds = false
             return
         }
 
         let requestID = UUID()
         routeRequestID = requestID
         isLoadingRoute = true
-        isPrefetchingRouteSpeeds = false
 
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: routeStart))
@@ -1467,6 +1435,9 @@ struct LocationSimulationView: View {
                 )
                 let routePlan = RouteSimulationPlan(
                     displayCoordinates: displayCoordinates,
+                    maneuverCoordinates: route.steps.dropFirst().dropLast().compactMap {
+                        $0.polyline.coordinateArray.first
+                    },
                     distance: route.distance,
                     expectedTravelTime: route.expectedTravelTime
                 )
@@ -1475,43 +1446,19 @@ struct LocationSimulationView: View {
                     guard routeRequestID == requestID else { return }
                     self.setRoutePlan(routePlan)
                     isLoadingRoute = false
-                    isPrefetchingRouteSpeeds = true
                     if let routePolyline {
                         position = .rect(routePolyline.boundingMapRect)
-                    }
-                }
-
-                let fallbackSpeed = route.expectedTravelTime > 0
-                    ? route.distance / route.expectedTravelTime
-                    : 13.4
-
-                await MainActor.run {
-                    guard routeRequestID == requestID else { return }
-                    routeSpeedPrefetchTask?.cancel()
-                    routeSpeedPrefetchTask = Task.detached(priority: .utility) {
-                        let playbackSamples = await prefetchRoutePlaybackSamples(
-                            displayCoordinates: displayCoordinates,
-                            fallbackSpeedMetersPerSecond: fallbackSpeed
-                        )
-                        guard !Task.isCancelled else { return }
-                        await MainActor.run {
-                            guard routeRequestID == requestID else { return }
-                            routePlaybackSamples = playbackSamples
-                            isPrefetchingRouteSpeeds = false
-                        }
                     }
                 }
             } catch is CancellationError {
                 await MainActor.run {
                     guard routeRequestID == requestID else { return }
                     isLoadingRoute = false
-                    isPrefetchingRouteSpeeds = false
                 }
             } catch {
                 await MainActor.run {
                     guard routeRequestID == requestID else { return }
                     isLoadingRoute = false
-                    isPrefetchingRouteSpeeds = false
                     alertTitle = "Route Failed"
                     alertMessage = error.localizedDescription
                     showAlert = true
@@ -1522,19 +1469,59 @@ struct LocationSimulationView: View {
 
     private func startRoutePlayback() {
         routePlaybackTask = Task {
-            var lastSuccessfulCoordinate = routePlaybackSamples.first?.coordinate
+            guard let routeCoordinates = routePlan?.displayCoordinates,
+                  let firstCoordinate = routeCoordinates.first else {
+                routePlaybackTask = nil
+                return
+            }
 
-            for sample in routePlaybackSamples.dropFirst() {
-                try? await Task.sleep(for: .seconds(sample.delayFromPrevious))
+            var lastSuccessfulCoordinate: CLLocationCoordinate2D? = firstCoordinate
+            var segmentIndex = 0
+            var segmentFraction = 0.0
+            var elapsedPlaybackTime: TimeInterval = 0
+
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(RouteSimulationDefaults.playbackTickInterval))
+                } catch {
+                    return
+                }
                 guard !Task.isCancelled else { return }
+                guard !isRoutePaused else { continue }
 
-                let code = await sendLocationUpdate(for: sample.coordinate)
+                let targetSpeed = min(
+                    max(routeSpeedKilometersPerHour, RouteSimulationDefaults.minimumSpeedKilometersPerHour),
+                    RouteSimulationDefaults.maximumSpeedKilometersPerHour
+                )
+                let speedFactor = usesRealisticSpeed
+                    ? realisticSpeedFactor(
+                        at: lastSuccessfulCoordinate ?? firstCoordinate,
+                        maneuverCoordinates: routePlan?.maneuverCoordinates ?? [],
+                        elapsedTime: elapsedPlaybackTime
+                    )
+                    : 1
+                let effectiveSpeed = max(
+                    RouteSimulationDefaults.minimumSpeedKilometersPerHour,
+                    targetSpeed * speedFactor
+                )
+                currentPlaybackSpeedKilometersPerHour = effectiveSpeed
+                elapsedPlaybackTime += RouteSimulationDefaults.playbackTickInterval
+                let speedMetersPerSecond = effectiveSpeed / 3.6
+                guard let next = advanceRoutePosition(
+                    along: routeCoordinates,
+                    segmentIndex: &segmentIndex,
+                    segmentFraction: &segmentFraction,
+                    distance: speedMetersPerSecond * RouteSimulationDefaults.playbackTickInterval
+                ) else { break }
+
+                let code = await sendLocationUpdate(for: next.coordinate)
                 guard code == 0 else {
                     await MainActor.run {
                         routePlaybackTask = nil
                         routePlaybackCoordinate = lastSuccessfulCoordinate
                         if let lastSuccessfulCoordinate {
                             startResendLoop(with: lastSuccessfulCoordinate)
+                            startCooldownReminder()
                         }
                         alertTitle = "Route Simulation Failed"
                         alertMessage = "Could not continue route simulation (error \(code))."
@@ -1543,20 +1530,34 @@ struct LocationSimulationView: View {
                     return
                 }
 
-                lastSuccessfulCoordinate = sample.coordinate
-                await MainActor.run {
-                    routePlaybackCoordinate = sample.coordinate
-                }
+                lastSuccessfulCoordinate = next.coordinate
+                routePlaybackCoordinate = next.coordinate
+                if next.completed { break }
             }
 
-            await MainActor.run {
-                routePlaybackTask = nil
-                if let lastSuccessfulCoordinate {
-                    routePlaybackCoordinate = lastSuccessfulCoordinate
-                    startResendLoop(with: lastSuccessfulCoordinate)
-                }
+            routePlaybackTask = nil
+            isRoutePaused = false
+            currentPlaybackSpeedKilometersPerHour = nil
+            if let lastSuccessfulCoordinate {
+                routePlaybackCoordinate = lastSuccessfulCoordinate
+                startResendLoop(with: lastSuccessfulCoordinate)
+                startCooldownReminder()
+                SimulationNotificationManager.shared.notifySimulationEnded(
+                    reason: "模擬路線已抵達終點。"
+                )
             }
         }
+    }
+
+    private var speedDisplayText: String {
+        let target = Int(routeSpeedKilometersPerHour.rounded())
+        guard usesRealisticSpeed,
+              isRouteRunning,
+              !isRoutePaused,
+              let currentPlaybackSpeedKilometersPerHour else {
+            return "\(target) km/h"
+        }
+        return "\(Int(currentPlaybackSpeedKilometersPerHour.rounded())) / \(target) km/h"
     }
 
     private func sendLocationUpdate(for coordinate: CLLocationCoordinate2D) async -> Int32 {

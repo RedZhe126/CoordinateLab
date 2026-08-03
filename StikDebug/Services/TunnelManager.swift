@@ -9,10 +9,31 @@ final class TunnelManager: ObservableObject {
     static let shared = TunnelManager()
 
     @Published private(set) var isConnected = false
+    @Published private(set) var isStarting = false
+    @Published private(set) var lastConnectionError: String?
+    private var reconnectAfterCurrentStart = false
+    private var pathChangeWorkItem: DispatchWorkItem?
+    private var networkPathObserver: NSObjectProtocol?
+    private var networkIsReachable = true
 
-    private var isStarting = false
+    private init() {
+        networkPathObserver = NotificationCenter.default.addObserver(
+            forName: .networkPathDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let snapshot = notification.object as? NetworkPathMonitor.Snapshot else {
+                return
+            }
+            self?.networkPathDidChange(snapshot)
+        }
+    }
 
-    private init() {}
+    deinit {
+        if let networkPathObserver {
+            NotificationCenter.default.removeObserver(networkPathObserver)
+        }
+    }
 
     func markDisconnected() {
         runOnMain {
@@ -20,10 +41,10 @@ final class TunnelManager: ObservableObject {
         }
     }
 
-    func start(showErrorUI: Bool = true) {
+    func start(showErrorUI: Bool = true, forceReconnect: Bool = false) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                self.start(showErrorUI: showErrorUI)
+                self.start(showErrorUI: showErrorUI, forceReconnect: forceReconnect)
             }
             return
         }
@@ -35,19 +56,20 @@ final class TunnelManager: ObservableObject {
         }
 
         guard !isStarting else {
+            if forceReconnect {
+                reconnectAfterCurrentStart = true
+            }
             return
         }
 
         isStarting = true
+        lastConnectionError = nil
 
-        DispatchQueue.global(qos: .userInteractive).async { [showErrorUI] in
-            let result: Result<Void, NSError>
-            do {
-                try JITEnableContext.shared.startTunnel()
-                result = .success(())
-            } catch {
-                result = .failure(error as NSError)
+        DispatchQueue.global(qos: .userInteractive).async { [showErrorUI, forceReconnect] in
+            if forceReconnect {
+                JITEnableContext.shared.invalidateTunnel()
             }
+            let result = self.connectWithRetry()
 
             DispatchQueue.main.async {
                 self.finishStart(result, showErrorUI: showErrorUI)
@@ -57,16 +79,91 @@ final class TunnelManager: ObservableObject {
 
     private func finishStart(_ result: Result<Void, NSError>, showErrorUI: Bool) {
         isStarting = false
+        let shouldReconnect = reconnectAfterCurrentStart
+        reconnectAfterCurrentStart = false
 
         switch result {
         case .success:
-            isConnected = true
-            LogManager.shared.addInfoLog("Tunnel connected successfully")
-            mountDeveloperDiskImageIfNeeded()
+            if networkIsReachable {
+                isConnected = true
+                lastConnectionError = nil
+                LogManager.shared.addInfoLog("Tunnel connected successfully")
+                mountDeveloperDiskImageIfNeeded()
+            } else {
+                isConnected = false
+                LogManager.shared.addWarningLog("Tunnel result discarded because the network is unavailable")
+            }
         case .failure(let error):
             isConnected = false
-            handleStartFailure(error, showErrorUI: showErrorUI)
+            lastConnectionError = connectionStatusMessage(for: error)
+            handleStartFailure(error, showErrorUI: showErrorUI && !shouldReconnect)
         }
+
+        if shouldReconnect {
+            LogManager.shared.addInfoLog("Rebuilding tunnel after network path changed during connection")
+            start(showErrorUI: false, forceReconnect: true)
+        }
+    }
+
+    private func connectWithRetry(maxAttempts: Int = 3) -> Result<Void, NSError> {
+        var lastError = NSError(
+            domain: "StikDebug",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "Tunnel connection failed"]
+        )
+
+        for attempt in 1...maxAttempts {
+            do {
+                try JITEnableContext.shared.startTunnel()
+                if attempt > 1 {
+                    LogManager.shared.addInfoLog("Tunnel connected on retry \(attempt) of \(maxAttempts)")
+                }
+                return .success(())
+            } catch {
+                lastError = error as NSError
+                guard attempt < maxAttempts, shouldRetry(lastError) else {
+                    break
+                }
+
+                let delay = 0.75 * Double(attempt)
+                LogManager.shared.addWarningLog(
+                    "Tunnel attempt \(attempt) of \(maxAttempts) failed; retrying in \(String(format: "%.2f", delay)) seconds"
+                )
+                Thread.sleep(forTimeInterval: delay)
+            }
+        }
+
+        return .failure(lastError)
+    }
+
+    private func shouldRetry(_ error: NSError) -> Bool {
+        ![-9, -17, -18].contains(error.code)
+    }
+
+    private func networkPathDidChange(_ snapshot: NetworkPathMonitor.Snapshot) {
+        pathChangeWorkItem?.cancel()
+        networkIsReachable = snapshot.isReachable
+
+        guard snapshot.isReachable else {
+            isConnected = false
+            DispatchQueue.global(qos: .utility).async {
+                JITEnableContext.shared.invalidateTunnel()
+            }
+            return
+        }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else {
+                return
+            }
+            LogManager.shared.addInfoLog(
+                "Reconnecting tunnel for new network path: \(snapshot.logDescription)"
+            )
+            self.isConnected = false
+            self.start(showErrorUI: false, forceReconnect: true)
+        }
+        pathChangeWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: workItem)
     }
 
     private func mountDeveloperDiskImageIfNeeded() {
@@ -125,6 +222,20 @@ final class TunnelManager: ObservableObject {
     }
 }
 
+private func connectionStatusMessage(for error: NSError) -> String {
+    let message = error.localizedDescription.lowercased()
+    if message.contains("no route") || message.contains("network is unreachable") {
+        return "LocalDevVPN 尚未建立裝置路由。請重新開啟 VPN 後再試。"
+    }
+    if message.contains("timed out") || message.contains("timeout") {
+        return "連線逾時。請保持 iPhone 解鎖，並確認 LocalDevVPN 已連線。"
+    }
+    if error.code == -9 {
+        return "配對檔已失效，請重新匯入。"
+    }
+    return "無法連接裝置。請重新開啟 LocalDevVPN 後再試。"
+}
+
 func startTunnelInBackground(showErrorUI: Bool = true) {
     TunnelManager.shared.start(showErrorUI: showErrorUI)
 }
@@ -159,7 +270,7 @@ private func tunnelConnectionAlertMessage(for error: NSError) -> String {
         recoverySteps = [
             "Open LocalDevVPN and confirm the VPN is connected.",
             "Make sure LocalDevVPN is using the default \(DeviceConnectionContext.defaultTargetIPAddress) address.",
-            "Reconnect Wi-Fi and LocalDevVPN, then try again.",
+            "Reconnect your current network and LocalDevVPN, then try again.",
             "If this keeps happening, select a fresh pairing file."
         ]
     } else if error.code == -18 || lowercasedMessage.contains("parse target ip") {
@@ -171,7 +282,7 @@ private func tunnelConnectionAlertMessage(for error: NSError) -> String {
     } else if lowercasedMessage.contains("timed out") || lowercasedMessage.contains("timeout") {
         likelyCause = "The app could not reach the device before the connection timed out."
         recoverySteps = [
-            "Confirm Wi-Fi and LocalDevVPN are both connected.",
+            "Confirm Wi-Fi or cellular data is available and LocalDevVPN is connected.",
             "Wake and unlock the target device.",
             "Confirm LocalDevVPN is exposing the device at \(targetIP)."
         ]
@@ -180,12 +291,19 @@ private func tunnelConnectionAlertMessage(for error: NSError) -> String {
         recoverySteps = [
             "Disconnect and reconnect LocalDevVPN.",
             "Confirm iOS shows the VPN indicator.",
-            "Try switching Wi-Fi off and on."
+            "Toggle Airplane Mode, then enable cellular data and LocalDevVPN again."
+        ]
+    } else if error.code == 61 || lowercasedMessage.contains("connection refused") {
+        likelyCause = "Remote Pairing refused the connection on the current network path."
+        recoverySteps = [
+            "Confirm cellular data or Wi-Fi is working and LocalDevVPN is connected.",
+            "Disconnect and reconnect LocalDevVPN, then use Try Again.",
+            "If iOS still rejects a cellular-only connection, use Wi-Fi or a personal hotspot as a fallback."
         ]
     } else {
         likelyCause = "The tunnel could not be created."
         recoverySteps = [
-            "Confirm Wi-Fi and LocalDevVPN are connected.",
+            "Confirm Wi-Fi or cellular data is available and LocalDevVPN is connected.",
             "Wake and unlock the target device.",
             "Reconnect LocalDevVPN, then try again."
         ]

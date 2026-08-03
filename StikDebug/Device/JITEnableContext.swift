@@ -41,24 +41,31 @@ final class JITEnableContext {
     private var tunnelSemaphore: DispatchSemaphore?
     private var lastTunnelError: NSError?
 
-    private let syslogQueue = DispatchQueue(label: "com.stik.syslogrelay.queue")
+    private let syslogQueue = DispatchQueue(label: "com.example.coordinatelab.device-log")
     private var syslogStreaming = false
     private var syslogClient: OpaquePointer?
     private var syslogLineHandler: SyslogLineHandler?
     private var syslogErrorHandler: SyslogErrorHandler?
 
-    var adapterHandle: OpaquePointer? { adapter }
-    var handshakeHandle: OpaquePointer? { handshake }
+    var adapterHandle: OpaquePointer? {
+        tunnelLock.withLock { adapter }
+    }
+
+    var handshakeHandle: OpaquePointer? {
+        tunnelLock.withLock { handshake }
+    }
 
     private init() {
-        let logURL = FileManager.default
-            .urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("idevice_log.txt")
+        let logURL = IdeviceLogStore.prepareURL()
 
         var path = Array(logURL.path.utf8CString)
         path.withUnsafeMutableBufferPointer { buffer in
-            _ = idevice_init_logger(Info, Debug, buffer.baseAddress)
+            // The upstream idevice library logs the complete RPPairing plist,
+            // including its private key, at Debug level. Keep useful connection
+            // diagnostics without ever persisting Debug/Trace messages.
+            _ = idevice_init_logger(Info, Info, buffer.baseAddress)
         }
+        IdeviceLogStore.protect(logURL)
     }
 
     deinit {
@@ -217,7 +224,7 @@ final class JITEnableContext {
         }
 
         do {
-            let newTunnel = try createTunnel(hostname: "StikDebug")
+            let newTunnel = try createTunnel(hostname: "CoordinateLab")
             newAdapter = newTunnel.adapter
             newHandshake = newTunnel.handshake
         } catch let tunnelError as NSError {
@@ -225,20 +232,57 @@ final class JITEnableContext {
             throw tunnelError
         }
 
-        if let handshake {
-            rsd_handshake_free(handshake)
-        }
-        if let adapter {
-            adapter_free(adapter)
-        }
-
+        tunnelLock.lock()
+        let oldHandshake = handshake
+        let oldAdapter = adapter
         adapter = newAdapter
         handshake = newHandshake
+        tunnelLock.unlock()
+
+        if let oldHandshake {
+            rsd_handshake_free(oldHandshake)
+        }
+        if let oldAdapter {
+            adapter_free(oldAdapter)
+        }
     }
 
     func ensureTunnel() throws {
-        if adapter == nil || handshake == nil {
+        let needsTunnel = tunnelLock.withLock {
+            adapter == nil || handshake == nil
+        }
+        if needsTunnel {
             try startTunnel()
+        }
+    }
+
+    /// Discards handles tied to the previous network path so the next attempt
+    /// performs a real handshake instead of treating a stale tunnel as valid.
+    func invalidateTunnel() {
+        while true {
+            tunnelLock.lock()
+            if tunnelConnecting {
+                let waitSemaphore = tunnelSemaphore
+                tunnelLock.unlock()
+                waitSemaphore?.wait()
+                waitSemaphore?.signal()
+                continue
+            }
+
+            let oldHandshake = handshake
+            let oldAdapter = adapter
+            handshake = nil
+            adapter = nil
+            lastTunnelError = nil
+            tunnelLock.unlock()
+
+            if let oldHandshake {
+                rsd_handshake_free(oldHandshake)
+            }
+            if let oldAdapter {
+                adapter_free(oldAdapter)
+            }
+            return
         }
     }
 

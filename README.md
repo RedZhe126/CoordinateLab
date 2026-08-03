@@ -1,158 +1,72 @@
-<div align="center">
-   <img width="217" height="217" src="/assets/StikDebug.png" alt="Logo">
-</div>
+# Coordinate Lab
 
-<div align="center">
-  <h1><b>StikDebug</b></h1>
-  <p><i>An on-device debugger/JIT enabler for iOS versions 17.4+ powered by <a href="https://github.com/jkcoxson/idevice">idevice</a>.</i></p>
-</div>
+<p align="center">
+  <img width="180" height="180" src="/StikDebug/Assets.xcassets/CoordinateLab.appiconset/CoordinateLab-1024.png" alt="Coordinate Lab app icon">
+</p>
 
-<h6 align="center">
-  <a href="https://discord.gg/ZnNcrRT3M8">
-    <img src="https://img.shields.io/badge/Discord-join%20us-7289DA?logo=discord&logoColor=white&style=for-the-badge&labelColor=23272A" />
-  </a>
-  <a href="https://github.com/StephenDev0/StikDebug/blob/main/LICENSE">
-    <img src="https://img.shields.io/github/license/StephenDev0/StikDebug?label=License&color=5865F2&style=for-the-badge&labelColor=23272A" />
-  </a>
-  <a href="https://github.com/StephenDev0/StikDebug/stargazers">
-    <img src="https://img.shields.io/github/stars/StephenDev0/StikDebug?label=Stars&color=FEE75C&style=for-the-badge&labelColor=23272A" />
-  </a>
-  <a href="https://github.com/StephenDev0/StikDebug/releases">
-    <img src="https://img.shields.io/github/v/release/StephenDev0/StikDebug?label=Latest&color=00BFFF&style=for-the-badge&labelColor=23272A" />
-  </a>
-  <br />
-</h6>
+Coordinate Lab is a security-hardened, location-only fork of [StephenDev0/StikDebug](https://github.com/StephenDev0/StikDebug). It removes the unrelated JIT, process, script, profile, and console interfaces and gives the app a new name, icon, and focused SwiftUI interface.
+
+> This project is intended for development and testing on devices you own or are authorized to test. Location simulation may violate third-party service rules. The cooldown display is advisory only and cannot prevent an account restriction.
 
 ## Features
-- **JIT:** Enable Just In Time compilation for sideloaded apps that have the `get-task-allow` entitlement.
-- **App Launching:** Launch every app installed on your device.
-- **Console:** Live app and system logs.
-- **Scripts:** Manage automation scripts (mainly used for iOS 26 JIT). 
-- **App Expiry:** See when apps will expire and install/remove profiles.
-- **Device Info:** View detailed device metadata.
-- **Processes:** Inspect running apps/processes and terminate them.
-- **Location Simulator:** Simulate the GPS location of your device.
 
-## Download
-> [!NOTE]
-> **Notice:** StikDebug is no longer available on the App Store. Please use the official download methods below.
+- Apple Maps place search, coordinates, route geometry, and route alternatives through MapKit.
+- Adjustable movement speed from 1–100 km/h, including changes while a simulation is running.
+- Pause and resume from the current simulated position.
+- Optional gentle speed variation and approximate maneuver slowdowns.
+- Advisory cooldown capsule before choosing another simulated destination.
+- Local notification when a simulation finishes.
+- Wi-Fi and cellular path monitoring, tunnel re-establishment, and bounded connection retry.
+- Local-only pairing-file storage with iOS file protection and backup exclusion.
 
-<div align="center" style="display: flex; justify-content: center; align-items: center; gap: 16px; flex-wrap: wrap;">
-   <a href="https://stikstore.app/altdirect/?url=https://stikdebug.xyz/index.json" target="_blank">
-     <img src="https://github.com/stikstore/altdirect/blob/main/assets/png/AltSource_Blue.png" alt="Add AltSource" width="200">
-   </a>
-   <a href="https://github.com/StephenDev0/StikDebug/releases/download/3.1.9/StikDebug-3.1.9.ipa" target="_blank">
-     <img src="https://github.com/stikstore/altdirect/blob/main/assets/png/Download_Blue.png" alt="Download .ipa" width="200">
-   </a>
-</div>
+## Requirements and limitations
 
-## Compatibility
+- iPhone or iPad running iOS 17.4 or later.
+- Xcode 16 or later and an Apple signing identity.
+- A valid pairing file for the same device.
+- A loopback tunnel such as LocalDevVPN. Coordinate Lab does **not** remove this requirement: the Remote Pairing service must remain reachable through the `10.7.0.1` VPN route.
+- Cellular support depends on iOS Network Extension behavior, the carrier, and LocalDevVPN. It must be verified on a real device; some carrier/VPN combinations may still report “No route to host.”
+- The realistic-speed option uses route maneuvers and smooth bounded variation. It is not live traffic data and does not know the actual traffic-light state.
 
-| iOS Version              | Status               | Notes                                                                 |
-|--------------------------|----------------------|-----------------------------------------------------------------------|
-| 1.0 – 17.3.X             | Not supported        | Uses Different Connection Protocols                                   |
-| 17.4 – 18.x              | Fully supported      | Stable                                                                |
-| 26.0+              | Supported            | Limited App Availability (Developers need to update their apps to work.) |
+## Build with Xcode
 
-## How to Enable JIT
+1. Clone the source:
 
-StikDebug enables **JIT** for sideloaded apps on iOS 17.4+ without needing a computer after the initial pairing setup.
-
-### Requirements
-- StikDebug installed (via AltSource, direct .ipa, or self-built)
-- A valid **pairing file** (.plist / .mobiledevicepairing) for your device
-- SideStore / AltStore / similar sideload tool (for app refreshing)
-- A loopback VPN such as [LocalDevVPN](https://apps.apple.com/us/app/localdevvpn/id6755608044)
-
-### Steps
-1. **Obtain a pairing file**  
-   - Detailed guide: [Pairing File Instructions](https://github.com/StephenDev0/StikDebug-Guide/blob/main/pairing_file.md) (or ask in Discord).
-
-2. **Set up VPN**  
-   - Launch LocalDevVPN and enable the VPN.
-
-4. **Enable JIT for an app**  
-   - Launch StikDebug and tapp the `Enable JIT` button.
-   - Select your sideloaded app from the list in StikDebug.  
-
-**Troubleshooting**  
-- "Connection dropped" or loopback errors → Check iOS version compatibility / beta warnings.  
-- Heartbeat errors → Ensure that the VPN is on and that you are connecected to Wi-Fi. It may be a pairing file issue.
-- Pairing file issues → Replace file with device unlocked & trusted.  
-- Still stuck? Join the [Discord](https://discord.gg/ZnNcrRT3M8) with logs/screenshots.
-
-<!-- 
-## Screenshots
-
-<div align="center">
-  <img src="screenshots/pairing-import.png" width="320" alt="Pairing file import screen">
-  <img src="screenshots/app-list.png" width="320" alt="Sideloaded apps list">
-  <img src="screenshots/jit-enabled.png" width="320" alt="JIT successfully enabled">
-  <img src="screenshots/processes.png" width="320" alt="Process management tab">
-</div>
-
-(Add images to a /screenshots/ folder in the repo and uncomment when ready.)
--->
-
-## Building from Source
-
-### Requirements
-- macOS (latest recommended)
-- Xcode 16+ (Xcode 26+ preferred for iOS 26+ support)
-- iOS device on iOS 17.4+ (for testing)
-- Git
-- Basic Xcode/Swift knowledge
-
-### Steps
-1. **Clone the repo**
-   ```bash
-   git clone https://github.com/StephenDev0/StikDebug.git
-   cd StikDebug
+   ```sh
+   git clone https://github.com/RedZhe126/CoordinateLab.git
+   cd CoordinateLab
    ```
 
-2. **Open in Xcode**
-   - Launch Xcode
-   - Open `StikDebug.xcodeproj`
+2. Open `StikDebug.xcodeproj` in Xcode.
+3. Select the **StikDebug** target, then choose your own Team under **Signing & Capabilities**.
+4. Replace `com.example.CoordinateLab` with a bundle identifier unique to your Apple account.
+5. Select your connected iPhone and press **Run**.
+6. Import only the pairing file created for that iPhone, enable LocalDevVPN, then open the location simulator.
 
-3. **Configure signing**
-   - Select the **StikDebug** target
-   - Go to **Signing & Capabilities**
-   - Sign in with your Apple ID (free or paid developer account)
-   - Set a unique **Bundle Identifier** (e.g., `com.yourname.StikDebug`)
+The internal Xcode target remains named `StikDebug` to preserve upstream project history; the installed app is displayed as **Coordinate Lab**.
 
-4. **Build & install**
-   - Select your connected device
-   - Press **Cmd + R** (or Product → Run)
-   - Trust the certificate on device: Settings → General → VPN & Device Management
+## Privacy and security
 
-After install, follow the JIT setup steps above (pairing import, etc.).
+- No analytics, advertising SDK, telemetry endpoint, or user-data upload is included.
+- The pairing file stays in the app's Application Support directory, uses complete-unless-open file protection, and is excluded from device backups.
+- Device-side diagnostic collection is limited to informational `idevice` output used for connection troubleshooting.
+- Developer Disk Images are downloaded only from pinned revisions and checked against expected SHA-256 values before use.
+- Pairing files, signing certificates, provisioning profiles, private keys, and logs are ignored by Git.
+
+Never attach a pairing file, Apple ID, private key, provisioning profile, or complete device log to an issue. See [SECURITY.md](SECURITY.md) for safe reporting guidance.
+
+### Remaining trust boundary
+
+`StikDebug/idevice/libidevice_ffi.a` is a precompiled upstream library required for the Remote Pairing and location-simulation protocol. Removing it would break the main feature. This repository does not claim that the binary has been independently reproduced from source; security-sensitive users should audit or reproducibly rebuild the corresponding [idevice](https://github.com/jkcoxson/idevice) library before signing the app. This is the largest unresolved supply-chain risk in the source tree.
 
 ## Contributing
 
-Thank you for your interest in contributing to this project. Contributions of all kinds are welcome.
+Keep changes focused on location simulation, privacy, reliability, and accessibility. Test connection changes on a physical iOS device over both Wi-Fi and cellular. Sanitise logs before opening an issue or pull request.
 
-### Reporting Bugs
-If you discover a bug, please open an issue and include:
-- A clear and descriptive title
-- Steps to reproduce the issue
-- Expected behavior vs. actual behavior
-- Relevant logs, screenshots, or environment details (iOS version, device model, etc.)
+## Attribution and license
 
-### Suggesting Features
-To propose a new feature, open a feature request issue and provide:
-- A clear description of the feature
-- The problem it solves or the use case it addresses
-- Any relevant examples or implementation ideas
+Coordinate Lab is based on [StikDebug](https://github.com/StephenDev0/StikDebug) by StephenDev0 and contributors. Original notices and Git history are retained; additional attribution is recorded in [NOTICE.md](NOTICE.md).
 
-### Code Contributions (Best Practices)
-- Follow normal Swift and SwiftUI style.
-- Write clear and easy to understand code.
-- Keep your changes consistent with how the project is already set up.
-- Make sure everything builds and works without errors.
+The complete project, including modifications, is distributed under the [GNU Affero General Public License v3.0](LICENSE). If you distribute or provide a modified version over a network, you must satisfy the corresponding-source requirements of the AGPL-3.0.
 
-We appreciate your time and effort in helping improve this project.
-
-## Code Help
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/stephendev0/stikdebug)
-## License
-StikDebug is licensed under **AGPL-3.0**. See [`LICENSE`](LICENSE) for details.
+Apple and Apple Maps are trademarks of Apple Inc. This project is independent and is not endorsed by Apple.

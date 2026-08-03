@@ -29,14 +29,16 @@ enum PairingFileStore {
             if !fileManager.fileExists(atPath: destination.path) ||
                 !fileManager.contentsEqual(atPath: documentURL.path, andPath: destination.path) {
                 try? replaceItem(at: destination, with: documentURL, fileManager: fileManager)
-                protectPairingFile(at: destination, fileManager: fileManager)
             }
+            protectPairingFile(at: destination, fileManager: fileManager)
+            removeDocumentImportCopies(fileManager: fileManager)
             return destination
         }
 
         if !fileManager.fileExists(atPath: destination.path) {
             migrateLegacyCopy(to: destination, fileManager: fileManager)
         }
+        protectPairingFile(at: destination, fileManager: fileManager)
         return destination
     }
 
@@ -50,6 +52,7 @@ enum PairingFileStore {
 
         try replaceItem(at: url, with: documentsDestination, fileManager: fileManager)
         protectPairingFile(at: url, fileManager: fileManager)
+        removeDocumentImportCopies(fileManager: fileManager)
     }
 
     static func importFromPicker(_ sourceURL: URL, fileManager: FileManager = .default) throws {
@@ -139,7 +142,27 @@ enum PairingFileStore {
         }
     }
 
+    private static func removeDocumentImportCopies(fileManager: FileManager) {
+        let documentCopies = [
+            documentsURL,
+            URL.documentsDirectory.appendingPathComponent(legacyFileName)
+        ]
+        for documentURL in documentCopies where fileManager.fileExists(atPath: documentURL.path) {
+            try? fileManager.removeItem(at: documentURL)
+        }
+    }
+
     private static func protectPairingFile(at url: URL, fileManager: FileManager) {
-        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try? fileManager.setAttributes(
+            [
+                .posixPermissions: 0o600,
+                .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
+            ],
+            ofItemAtPath: url.path
+        )
+        var protectedURL = url
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? protectedURL.setResourceValues(resourceValues)
     }
 }
