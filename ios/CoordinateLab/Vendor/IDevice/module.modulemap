@@ -1,0 +1,4 @@
+module IDevice {
+    header "IDeviceBridge.h"
+    export *
+}

@@ -1,0 +1,20 @@
+# Xcode user state and build products
+xcuserdata/
+DerivedData/
+.build/
+build/
+*.ipa
+*.dSYM
+*.dSYM.zip
+.DS_Store
+
+# Signing and private material
+*.mobileprovision
+*.p12
+*.pfx
+*.cer
+*.key
+*.pem
+*.log
+Local.xcconfig
+.build-derived/
