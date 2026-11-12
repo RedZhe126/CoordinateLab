@@ -1,0 +1,103 @@
+name: Build iLoader (Coordinate Lab)
+
+# Builds the modified iLoader in ./iloader that recognises Coordinate Lab
+# (座標實驗室) for "Place In". Auto-update is disabled in this build so the
+# official iLoader can never overwrite it.
+#
+# - Manual run / push touching iloader/: build artifacts only (Actions tab).
+# - Push a tag like `iloader-v2.3.1-cl1`: also publish a GitHub Release.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    paths:
+      - "iloader/**"
+      - ".github/workflows/build-iloader.yml"
+    tags:
+      - "iloader-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            args: "--target x86_64-pc-windows-msvc --bundles nsis"
+            bundle_glob: "iloader/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"
+            name: windows-x64
+          - platform: macos-latest
+            rust_target: ""
+            args: "--target universal-apple-darwin --bundles dmg"
+            bundle_glob: "iloader/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg"
+            name: macos-universal
+    runs-on: ${{ matrix.platform }}
+    defaults:
+      run:
+        working-directory: iloader
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.rust_target }}
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            iloader/src-tauri/target
+          key: ${{ matrix.name }}-cl-iloader-${{ hashFiles('iloader/src-tauri/Cargo.lock') }}
+
+      - name: Add MSVC to PATH
+        if: startsWith(matrix.platform, 'windows')
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Perl and Make for Windows
+        if: startsWith(matrix.platform, 'windows')
+        run: choco install strawberryperl make --no-progress
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install frontend dependencies
+        run: bun i --frozen-lockfile
+
+      - name: Build
+        run: bunx tauri build ${{ matrix.args }} --config src-tauri/coordinatelab.conf.json
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: iloader-CoordinateLab-${{ matrix.name }}
+          path: ${{ matrix.bundle_glob }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/iloader-v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: iLoader for Coordinate Lab ${{ github.ref_name }}
+          body: |
+            Unofficial iLoader build that recognises Coordinate Lab (座標實驗室) for Place In.
+            Auto-update is disabled so the official iLoader will not overwrite it.
+            Builds are unsigned: Windows SmartScreen / macOS Gatekeeper will warn on first launch.
+            This release contains no pairing files or device data.
+          files: dist/*
